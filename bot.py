@@ -1,6 +1,9 @@
 import asyncio
+import base64
 import csv
 import datetime as dt
+import hmac
+import html
 import json
 import math
 import os
@@ -9,6 +12,7 @@ import re
 import sys
 import time
 import uuid
+from urllib.parse import parse_qs
 from pathlib import Path
 
 import httpx
@@ -41,6 +45,7 @@ CRASH_MAX_CASHOUT = float(env("CRASH_MAX_CASHOUT", "3"))
 DAILY_LOSS_LIMIT = float(env("DAILY_LOSS_LIMIT", "1"))
 MAX_BETS_PER_DAY = int(env("MAX_BETS_PER_DAY", "10"))
 DRY_RUN = env("DRY_RUN", "true").lower() != "false"
+DASHBOARD_KEY = env("DASHBOARD_KEY")  # password for the web dashboard. Empty means the dashboard is off.
 
 STATE = Path(env("STATE_PATH", "state.json"))
 LOG = Path(env("LOG_PATH", "trades.csv"))
@@ -341,17 +346,167 @@ async def find_channel(client):
     sys.exit(f"Channel not found: {CHANNEL}")
 
 
+# ---------- web dashboard (password protected) ----------
+CSS = """
+:root{--bg:#eef1f4;--card:#fff;--ink:#14202b;--mut:#5d6b78;--line:#d5dce3;--acc:#0e7c86;--bad:#b3402f}
+@media (prefers-color-scheme:dark){:root{--bg:#0f171d;--card:#17222b;--ink:#e6edf2;--mut:#92a1ad;--line:#26343f;--acc:#4fc3cc;--bad:#e8806f}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:820px;margin:0 auto;padding:20px 16px 48px}h1{font-size:26px;margin:0 0 4px}h2{font-size:17px;margin:26px 0 8px}
+.sub{color:var(--mut);margin:0 0 16px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+.grid div{padding:12px 10px 12px 0}.grid b{display:block;font-size:22px}.grid span{color:var(--mut);font-size:14px}
+pre{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px;overflow-x:auto;font:13px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap}
+form{display:inline-flex;gap:8px;margin:0 8px 8px 0}input{font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink);width:150px}
+button{font:inherit;font-weight:600;padding:8px 14px;border:0;border-radius:6px;background:var(--ink);color:var(--bg);cursor:pointer}
+table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;padding:6px 10px 6px 0;border-bottom:1px solid var(--line);white-space:nowrap}th{color:var(--mut);font-weight:600}
+.wrap{overflow-x:auto}.bad{color:var(--bad)}.ok{color:var(--acc)}
+"""
+
+
+def csrf_token():
+    return hmac.new(DASHBOARD_KEY.encode(), b"csrf", "sha256").hexdigest()[:32]
+
+
+def authorized(headers):
+    if not DASHBOARD_KEY:
+        return False
+    auth = headers.get("authorization", "")
+    if not auth.lower().startswith("basic "):
+        return False
+    try:
+        password = base64.b64decode(auth[6:]).decode().partition(":")[2]
+    except Exception:
+        return False
+    return hmac.compare_digest(password.encode(), DASHBOARD_KEY.encode())
+
+
+def recent_trades(limit=20):
+    if not LOG.exists():
+        return []
+    with LOG.open() as f:
+        return list(csv.DictReader(f))[-limit:][::-1]
+
+
+def dashboard_html():
+    e = html.escape
+    state = load_state()
+    bal = state.get("balance")
+    paused = state["paused"]
+    tok = csrf_token()
+    mode = "PAPER (dry run)" if DRY_RUN else "LIVE"
+    cols = ("ts_utc", "source", "game", "cashout", "mines", "tile", "amount", "result", "pnl")
+    rows = "".join(
+        "<tr>" + "".join(
+            f"<td>{e((r.get(k) or '')[:16].replace('T', ' ') if k == 'ts_utc' else str(r.get(k) or ''))}</td>"
+            for k in cols) + "</tr>"
+        for r in recent_trades())
+    advice_text = advice(bal) if bal else "Save a balance to see bet and stop advice."
+    settings = (f"channel={CHANNEL}\nbet={trim(BET)}  crash bet={trim(CRASH_BET)}  max bet={trim(MAX_BET)}\n"
+                f"daily stop={trim(DAILY_LOSS_LIMIT)}  max bets per day={MAX_BETS_PER_DAY}  currency={CURRENCY}")
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="refresh" content="30">
+<title>Stake signal bot</title><style>{CSS}</style></head><body><main>
+<h1>Stake signal bot</h1><p class="sub">Updated {dt.datetime.now(dt.timezone.utc):%Y-%m-%d %H:%M} UTC. The page refreshes every 30 seconds.</p>
+<div class="grid">
+<div><b class="{'bad' if not DRY_RUN else 'ok'}">{e(mode)}</b><span>Mode (set by DRY_RUN on Render)</span></div>
+<div><b class="{'bad' if paused else 'ok'}">{'Paused' if paused else 'Running'}</b><span>Bot state</span></div>
+<div><b>{state['bets']}</b><span>Bets today</span></div>
+<div><b>{state['pnl']:+.4f}</b><span>Result today</span></div>
+<div><b>{state.get('paper_pnl', 0.0):+.4f}</b><span>Paper total over {state.get('paper_bets', 0)} bets</span></div>
+<div><b>{e(trim(bal)) if bal else 'not set'}</b><span>Balance you entered</span></div>
+</div>
+<h2>Controls</h2>
+<form method="post" action="/action"><input type="hidden" name="t" value="{tok}">
+<button name="action" value="{'go' if paused else 'stop'}">{'Resume bot' if paused else 'Pause bot'}</button></form>
+<form method="post" action="/action"><input type="hidden" name="t" value="{tok}">
+<input name="value" inputmode="decimal" placeholder="Balance"><button name="action" value="balance">Save balance</button></form>
+<p class="sub">Going live is not a button. Change DRY_RUN on Render and redeploy.</p>
+<h2>Risk advice</h2><pre>{e(advice_text)}</pre>
+<h2>Report</h2><pre>{e(report())}</pre>
+<h2>Settings</h2><pre>{e(settings)}</pre>
+<h2>Last 20 trades</h2><div class="wrap"><table><thead><tr>{''.join(f'<th>{c}</th>' for c in cols)}</tr></thead>
+<tbody>{rows or '<tr><td>No trades yet.</td></tr>'}</tbody></table></div>
+</main></body></html>"""
+
+
+REASONS = {200: "OK", 303: "See Other", 400: "Bad Request", 401: "Unauthorized", 404: "Not Found", 405: "Method Not Allowed"}
+
+
+async def respond(writer, status, body, ctype="text/html; charset=utf-8", extra=""):
+    data = body.encode()
+    head = (f"HTTP/1.1 {status} {REASONS[status]}\r\nContent-Type: {ctype}\r\nContent-Length: {len(data)}\r\n"
+            f"Cache-Control: no-store\r\nConnection: close\r\n{extra}\r\n")
+    writer.write(head.encode() + data)
+    await writer.drain()
+
+
+async def read_request(reader):
+    head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 10)
+    lines = head.decode("latin-1").split("\r\n")
+    method, path, _ = lines[0].split(" ", 2)
+    headers = {}
+    for line in lines[1:]:
+        key, sep, value = line.partition(":")
+        if sep:
+            headers[key.strip().lower()] = value.strip()
+    body = b""
+    length = int(headers.get("content-length") or 0)
+    if length:
+        body = await asyncio.wait_for(reader.readexactly(min(length, 4096)), 10)
+    return method, path.split("?")[0], headers, body
+
+
+def apply_action(form):
+    state = load_state()
+    action = (form.get("action") or [""])[0]
+    if action == "stop":
+        state["paused"] = True
+    elif action == "go":
+        state["paused"] = False
+    elif action == "balance":
+        try:
+            value = float((form.get("value") or [""])[0])
+        except ValueError:
+            value = 0
+        if value > 0:
+            state["balance"] = value
+    save_state(state)
+
+
 async def health_server():
-    """Render web services need an open port. Workers skip this."""
+    """Open the web port. / answers ok for Render. /dashboard needs DASHBOARD_KEY. Workers skip this."""
     port = env("PORT")
     if not port:
         return
 
     async def handle(reader, writer):
-        await reader.read(1024)
-        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-        await writer.drain()
-        writer.close()
+        try:
+            method, path, headers, body = await read_request(reader)
+            if path == "/":
+                await respond(writer, 200, "ok", "text/plain")
+            elif path in ("/dashboard", "/action"):
+                if not DASHBOARD_KEY:
+                    await respond(writer, 404, "Set DASHBOARD_KEY on Render to turn the dashboard on.", "text/plain")
+                elif not authorized(headers):
+                    await asyncio.sleep(1)
+                    await respond(writer, 401, "Login required", "text/plain",
+                                  'WWW-Authenticate: Basic realm="Stake bot"\r\n')
+                elif path == "/dashboard" and method in ("GET", "HEAD"):
+                    await respond(writer, 200, dashboard_html())
+                elif path == "/action" and method == "POST":
+                    form = parse_qs(body.decode())
+                    if not hmac.compare_digest((form.get("t") or [""])[0], csrf_token()):
+                        await respond(writer, 400, "Bad request", "text/plain")
+                    else:
+                        apply_action(form)
+                        await respond(writer, 303, "", "text/plain", "Location: /dashboard\r\n")
+                else:
+                    await respond(writer, 405, "Method not allowed", "text/plain")
+            else:
+                await respond(writer, 404, "Not Found", "text/plain")
+        except Exception:
+            pass
+        finally:
+            writer.close()
 
     await asyncio.start_server(handle, "0.0.0.0", int(port))
 
