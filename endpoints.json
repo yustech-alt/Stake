@@ -1,0 +1,14 @@
+{
+  "start": {
+    "path": "/_api/casino/mines/bet",
+    "body": "REPLACE_WITH_CAPTURED_BODY"
+  },
+  "reveal": {
+    "path": "/_api/casino/mines/next",
+    "body": "REPLACE_WITH_CAPTURED_BODY"
+  },
+  "cashout": {
+    "path": "REPLACE_WITH_CAPTURED_PATH",
+    "body": "REPLACE_WITH_CAPTURED_BODY"
+  }
+}

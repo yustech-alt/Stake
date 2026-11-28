@@ -1,0 +1,53 @@
+services:
+  - type: worker
+    name: stake-signal-bot
+    runtime: python
+    region: frankfurt
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    disk:
+      name: bot-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.3
+      - key: TG_API_ID
+        sync: false
+      - key: TG_API_HASH
+        sync: false
+      - key: TG_SESSION
+        sync: false
+      - key: STAKE_TOKEN
+        sync: false
+      - key: CHANNEL
+        value: BLESSED GENIUS
+      - key: TRIGGER
+        value: STAKE MINES SIGNAL
+      - key: CRASH_TRIGGER
+        value: STAKE SIGNAL DROP
+      - key: GO_PHRASE
+        value: get in now
+      - key: ROW_ORIGIN
+        value: bottom
+      - key: CURRENCY
+        value: usdt
+      - key: BET_AMOUNT
+        value: "0.0001"
+      - key: CRASH_BET
+        value: "0.0001"
+      - key: CRASH_MAX_CASHOUT
+        value: "3"
+      - key: MAX_BET
+        value: "0.0005"
+      - key: DAILY_LOSS_LIMIT
+        value: "0.001"
+      - key: MAX_BETS_PER_DAY
+        value: "10"
+      - key: STATE_PATH
+        value: /data/state.json
+      - key: LOG_PATH
+        value: /data/trades.csv
+      - key: DRY_RUN
+        value: "true"
