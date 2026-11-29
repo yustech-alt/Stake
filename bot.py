@@ -45,6 +45,7 @@ CRASH_MAX_CASHOUT = float(env("CRASH_MAX_CASHOUT", "3"))
 DAILY_LOSS_LIMIT = float(env("DAILY_LOSS_LIMIT", "1"))
 MAX_BETS_PER_DAY = int(env("MAX_BETS_PER_DAY", "10"))
 DRY_RUN = env("DRY_RUN", "true").lower() != "false"
+SEEN = {"at": None, "started": time.time()}
 DASHBOARD_KEY = env("DASHBOARD_KEY")  # password for the web dashboard. Empty means the dashboard is off.
 
 STATE = Path(env("STATE_PATH", "state.json"))
@@ -170,6 +171,13 @@ def risk_line(amount):
         return ""
     return (f" Risk: bet is {amount / bal * 100:.2f}% of balance. "
             f"Day {state['pnl']:+.4f} against a stop of -{trim(DAILY_LOSS_LIMIT)}.")
+
+
+def liveness():
+    """Return (minutes since the last channel message as text, hours since the bot started)."""
+    at = SEEN["at"]
+    last = "none since start" if at is None else f"{(time.time() - at) / 60:.0f} min ago"
+    return last, (time.time() - SEEN["started"]) / 3600
 
 
 # ---------- trade log, paper play and report ----------
@@ -413,6 +421,7 @@ def dashboard_html():
 <div><b>{state['pnl']:+.4f}</b><span>Result today</span></div>
 <div><b>{state.get('paper_pnl', 0.0):+.4f}</b><span>Paper total over {state.get('paper_bets', 0)} bets</span></div>
 <div><b>{e(trim(bal)) if bal else 'not set'}</b><span>Balance you entered</span></div>
+<div><b>{e(liveness()[0])}</b><span>Last channel message. Up {liveness()[1]:.1f}h</span></div>
 </div>
 <h2>Controls</h2>
 <form method="post" action="/action"><input type="hidden" name="t" value="{tok}">
@@ -470,6 +479,21 @@ def apply_action(form):
         if value > 0:
             state["balance"] = value
     save_state(state)
+
+
+async def keepalive():
+    """Free Render web services sleep after 15 minutes without web traffic. A sleeping bot misses signals.
+    This pings the bot's own public URL every 10 minutes. Set KEEPALIVE=false to turn it off."""
+    url = env("RENDER_EXTERNAL_URL")
+    if not url or env("KEEPALIVE", "true").lower() == "false":
+        return
+    async with httpx.AsyncClient(timeout=15) as http:
+        while True:
+            await asyncio.sleep(600)
+            try:
+                await http.get(url)
+            except Exception:
+                pass
 
 
 async def health_server():
@@ -567,6 +591,7 @@ async def main():
         await client.start()
 
     await health_server()
+    keep = asyncio.create_task(keepalive())  # noqa: F841 (kept alive by the loop)
     channel = await find_channel(client)
     stake = None if DRY_RUN else Stake()
     lock = asyncio.Lock()
@@ -578,6 +603,7 @@ async def main():
         text = event.raw_text or ""
         low = text.lower()
         now = time.time()
+        SEEN["at"] = now
 
         # Live call: "GET IN NOW" replying to an announced signal fires the bet.
         if GO_PHRASE in low:
@@ -586,6 +612,9 @@ async def main():
                 task = asyncio.create_task(fire(client, stake, lock, signal["game"], signal["params"]))
                 tasks.add(task)
                 task.add_done_callback(tasks.discard)
+            else:
+                await notify(client, f"Live call seen but no armed signal matched. It replies to message "
+                                     f"{event.message.reply_to_msg_id}. Armed: {list(pending)}.")
             return
 
         # Announcement: read the settings and wait for the live call.
@@ -620,7 +649,7 @@ async def main():
                 client,
                 f"Status: paused={state['paused']}, dry_run={DRY_RUN}, bets={state['bets']}, pnl={state['pnl']:+.4f}, "
                 f"balance={trim(bal) if bal else 'not set'}, paper={state.get('paper_pnl', 0.0):+.4f} "
-                f"over {state.get('paper_bets', 0)} bets.",
+                f"over {state.get('paper_bets', 0)} bets. Last channel message: {liveness()[0]}. Up {liveness()[1]:.1f}h.",
             )
         elif text == "report":
             await notify(client, report())
