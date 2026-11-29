@@ -481,6 +481,29 @@ def apply_action(form):
     save_state(state)
 
 
+async def rearm_from_history(client, channel, pending):
+    """After a restart, re-arm announcements from the last 30 minutes that have no live call yet."""
+    msgs = [m async for m in client.iter_messages(channel, limit=40)]
+    called = {m.reply_to_msg_id for m in msgs if GO_PHRASE in (m.raw_text or "").lower() and m.reply_to_msg_id}
+    now, count = time.time(), 0
+    for m in reversed(msgs):
+        sent = m.date.timestamp()
+        if now - sent > PENDING_TTL or m.id in called:
+            continue
+        text = m.raw_text or ""
+        low = text.lower()
+        if MINES_TRIGGER in low:
+            game, params = "mines", parse_mines(text)
+        elif CRASH_TRIGGER in low:
+            game, params = "crash", parse_crash(text)
+        else:
+            continue
+        if params:
+            arm(pending, m.id, game, params, sent)
+            count += 1
+    return count
+
+
 async def keepalive():
     """Free Render web services sleep after 15 minutes without web traffic. A sleeping bot misses signals.
     This pings the bot's own public URL every 10 minutes. Set KEEPALIVE=false to turn it off."""
@@ -665,7 +688,9 @@ async def main():
             else:
                 await notify(client, advice(bal, float(m[2] or 0.5), float(m[3] or 5)))
 
-    await notify(client, f"Bot online. Dry run: {DRY_RUN}. Listening to {channel.title}. Commands: stop, go, status, report, balance 3000, risk.")
+    rearmed = await rearm_from_history(client, channel, pending)
+    await notify(client, f"Bot online. Dry run: {DRY_RUN}. Listening to {channel.title}. "
+                         f"Re-armed {rearmed} recent signal(s). Commands: stop, go, status, report, balance 3000, risk.")
     await client.run_until_disconnected()
 
 
